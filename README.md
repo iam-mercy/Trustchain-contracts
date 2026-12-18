@@ -425,3 +425,6 @@ Built with ❤️ by the Trustchain Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-220 -->
 - #220: Renew the fleet roster reverse index with active membership
+
+<!-- handsoff-issue-221 -->
+- #221: Reject treasury proposals while a fleet is inactive

@@ -419,3 +419,6 @@ Built with ❤️ by the Trustchain Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-218 -->
 - #218: Remove the stale swap-output variable reference
+
+<!-- handsoff-issue-219 -->
+- #219: Resolve the settlement event payload type in the emitting module

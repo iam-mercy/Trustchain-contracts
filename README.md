@@ -422,3 +422,6 @@ Built with ❤️ by the Trustchain Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-219 -->
 - #219: Resolve the settlement event payload type in the emitting module
+
+<!-- handsoff-issue-220 -->
+- #220: Renew the fleet roster reverse index with active membership

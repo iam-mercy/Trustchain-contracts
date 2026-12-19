@@ -19,6 +19,8 @@ pub enum DataKey {
     PendingEscrowContract,
     /// Trusted swap-router contract used by `execute_settlement_swap`.
     SwapRouter,
+    /// Queued swap-router rotation awaiting timelock confirmation (Issue #257).
+    PendingSwapRouter,
     /// Per-driver preferred payout asset recorded via
     /// `set_driver_preference` (Issue #459).
     DriverPreference(Address),
@@ -156,6 +158,12 @@ impl SettlementContract {
     /// The router must implement `swap_exact_tokens_for_tokens` with the
     /// argument and return-value contract used by `execute_settlement_swap`.
     ///
+    /// Issue #257: the router is validated against self, admin, and escrow
+    /// addresses. Initial configuration (while `SwapRouter` is unset) applies
+    /// immediately; rotating an already-configured router queues a
+    /// `PendingPeerContractChange` that must be confirmed after
+    /// `PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS`.
+    ///
     /// Emits `swap_router_updated` with actor, old router, and new router so
     /// off-chain monitors can observe every routing change without polling
     /// storage (Issue #132).
@@ -164,7 +172,45 @@ impl SettlementContract {
         if !shared_types::is_admin(&env, &admin) {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
+        // Issue #257: reject self-referential and role-colliding router addresses.
+        if router == env.current_contract_address() || router == admin {
+            panic_with_error!(&env, TrustchainError::InvalidAddress);
+        }
+        if let Some(escrow) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::EscrowContract)
+        {
+            if router == escrow {
+                panic_with_error!(&env, TrustchainError::InvalidAddress);
+            }
+        }
         let old_router: Option<Address> = env.storage().instance().get(&DataKey::SwapRouter);
+        if old_router.is_some() {
+            // Rotating an active router: queue a timelocked proposal instead of
+            // overwriting immediately.
+            let activates_at = env
+                .ledger()
+                .timestamp()
+                .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+            env.storage().instance().set(
+                &DataKey::PendingSwapRouter,
+                &PendingPeerContractChange {
+                    address: router.clone(),
+                    proposed_by: admin.clone(),
+                    activates_at,
+                },
+            );
+            env.storage().instance().extend_ttl(
+                shared_types::ttl::LEDGER_TTL_THRESHOLD,
+                shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+            );
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "swap_router_change_proposed"),),
+                (admin, router, activates_at),
+            );
+            return;
+        }
         env.storage().instance().set(&DataKey::SwapRouter, &router);
         env.storage().instance().extend_ttl(
             shared_types::ttl::LEDGER_TTL_THRESHOLD,
@@ -178,6 +224,62 @@ impl SettlementContract {
                 new_router: router,
             },
         );
+    }
+
+    /// Confirm a queued swap-router rotation once its timelock has elapsed.
+    pub fn confirm_swap_router(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingSwapRouter)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, TrustchainError::ContractChangeTimelockNotElapsed);
+        }
+        let old_router: Option<Address> = env.storage().instance().get(&DataKey::SwapRouter);
+        env.storage()
+            .instance()
+            .set(&DataKey::SwapRouter, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingSwapRouter);
+        env.storage().instance().extend_ttl(
+            shared_types::ttl::LEDGER_TTL_THRESHOLD,
+            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (shared_types::events::swap_router_updated(&env),),
+            SwapRouterUpdatedEvent {
+                admin: pending.proposed_by,
+                old_router,
+                new_router: pending.address,
+            },
+        );
+    }
+
+    /// Cancel a pending swap-router rotation before confirmation. Admin only.
+    pub fn cancel_swap_router_change(env: Env, admin: Address) {
+        admin.require_auth();
+        if !shared_types::is_admin(&env, &admin) {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        if !env.storage().instance().has(&DataKey::PendingSwapRouter) {
+            panic_with_error!(&env, TrustchainError::NoPendingContractChange);
+        }
+        env.storage().instance().remove(&DataKey::PendingSwapRouter);
+        env.storage().instance().extend_ttl(
+            shared_types::ttl::LEDGER_TTL_THRESHOLD,
+            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "swap_router_change_cancelled"),),
+            (admin,),
+        );
+    }
+
+    /// Inspect the pending swap-router rotation, if any.
+    pub fn get_pending_swap_router(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage().instance().get(&DataKey::PendingSwapRouter)
     }
 
     /// Get the configured swap-router contract.
@@ -202,243 +304,6 @@ impl SettlementContract {
     /// changes (Issue #589).
     pub fn set_driver_preference(env: Env, driver: Address, to_token: Address) {
         driver.require_auth();
-        if !is_token_contract(&env, &to_token) {
-            panic_with_error!(&env, SettlementError::InvalidPreferenceToken);
-        }
-        let driver_clone = driver.clone();
+        if !is_token_contrac
 
-        let key = DataKey::DriverPreference(driver);
-        env.storage().persistent().set(&key, &to_token);
-        env.storage().persistent().extend_ttl(
-            &key,
-            shared_types::ttl::LEDGER_TTL_THRESHOLD,
-            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-        );
-        env.storage().instance().extend_ttl(
-            shared_types::ttl::LEDGER_TTL_THRESHOLD,
-            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        env.events().publish(
-            (shared_types::events::driver_preference_updated(&env),),
-            DriverPreferenceUpdatedEvent {
-                driver: driver_clone,
-                target_token: Some(to_token),
-                timestamp: env.ledger().timestamp(),
-            },
-        );
-    }
-
-    /// Clear a driver's custom payout preference, routing settlements through
-    /// the default native escrow token instead.
-    ///
-    /// Any driver may clear their own preference; the caller must authenticate
-    /// as the driver (Issue #589).
-    pub fn clear_driver_preference(env: Env, driver: Address) {
-        driver.require_auth();
-        let driver_clone = driver.clone();
-
-        let key = DataKey::DriverPreference(driver);
-        env.storage().persistent().remove(&key);
-
-        env.events().publish(
-            (shared_types::events::driver_preference_updated(&env),),
-            DriverPreferenceUpdatedEvent {
-                driver: driver_clone,
-                target_token: None,
-                timestamp: env.ledger().timestamp(),
-            },
-        );
-    }
-
-    /// Get driver's preferred asset for payment
-    pub fn get_driver_preference(env: Env, driver: Address) -> Option<Address> {
-        env.storage()
-            .instance()
-            .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
-        let key = DataKey::DriverPreference(driver);
-        env.storage().persistent().get(&key)
-    }
-
-    /// Return the receipt of a completed swap for `(escrow, delivery_id)`.
-    pub fn get_swap_receipt(env: Env, escrow: Address, delivery_id: u64) -> Option<SwapReceipt> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::SwapReceipt(escrow, delivery_id))
-    }
-
-    /// Swap escrow-funded tokens through the configured router.
-    ///
-    /// The router is approved for exactly `amount` of `from_token` for the
-    /// duration of the call, and that allowance is reset to zero as soon as
-    /// the router returns. After a successful swap the router therefore holds
-    /// no residual allowance; any failure reverts the approval with the rest
-    /// of the transaction.
-    pub fn execute_settlement_swap(
-        env: Env,
-        caller: Address,
-        delivery_id: u64,
-        driver: Address,
-        from_token: Address,
-        to_token: Address,
-        recipient: Address,
-        amount: i128,
-        min_amount_out: i128,
-        deadline: u64,
-    ) -> i128 {
-        caller.require_auth();
-
-        env.storage()
-            .instance()
-            .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
-
-        let escrow_contract: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::EscrowContract)
-            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized));
-
-        if caller != escrow_contract {
-            panic_with_error!(&env, TrustchainError::Unauthorized);
-        }
-
-        let now = env.ledger().timestamp();
-        if deadline < now
-            || deadline > now.saturating_add(shared_types::SETTLEMENT_SWAP_DEADLINE_WINDOW_SECONDS)
-        {
-            panic_with_error!(&env, SettlementError::InvalidSwapDeadline);
-        }
-
-        if amount <= 0 || min_amount_out < 0 || from_token == to_token {
-            panic_with_error!(&env, SettlementError::InvalidSwapParameters);
-        }
-
-        let receipt_key = DataKey::SwapReceipt(caller.clone(), delivery_id);
-        if env.storage().persistent().has(&receipt_key) {
-            panic_with_error!(&env, SettlementError::SwapAlreadySettled);
-        }
-
-        let preference: Option<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::DriverPreference(driver.clone()));
-        if preference.as_ref() != Some(&to_token) {
-            panic_with_error!(&env, SettlementError::PreferenceMismatch);
-        }
-
-        let router: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::SwapRouter)
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::SwapRouterNotConfigured));
-
-        let current_contract = env.current_contract_address();
-        if recipient == current_contract || recipient == router || recipient == caller {
-            panic_with_error!(&env, SettlementError::InvalidSwapRecipient);
-        }
-
-        // Pull the input from the escrow inside this call frame. If anything
-        // below fails, the whole frame — including this transfer — is rolled
-        // back, so a failed swap can never strand escrow funds here. The
-        // escrow pre-authorizes exactly this transfer.
-        let input_token = soroban_sdk::token::Client::new(&env, &from_token);
-        input_token.transfer(&caller, &current_contract, &amount);
-        let balance_before = input_token.balance(&current_contract);
-        if balance_before < amount {
-            panic_with_error!(&env, SettlementError::InsufficientSwapBalance);
-        }
-        let expiration_ledger = env
-            .ledger()
-            .sequence()
-            .checked_add(1)
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::InvalidSwapParameters));
-
-        input_token.approve(&current_contract, &router, &amount, &expiration_ledger);
-
-        let output_token = soroban_sdk::token::Client::new(&env, &to_token);
-        let recipient_out_before = output_token.balance(&recipient);
-
-        let reported_amount_out: i128 = env.invoke_contract(
-            &router,
-            &soroban_sdk::Symbol::new(&env, "swap_exact_tokens_for_tokens"),
-            soroban_sdk::vec![
-                &env,
-                current_contract.into_val(&env),
-                from_token.into_val(&env),
-                to_token.into_val(&env),
-                recipient.into_val(&env),
-                amount.into_val(&env),
-                min_amount_out.into_val(&env),
-                deadline.into_val(&env),
-            ],
-        );
-
-        // Revoke any residual allowance so the router never retains spend
-        // rights over settlement funds once the swap returns, regardless of
-        // how much of the approved amount it actually consumed.
-        input_token.approve(&current_contract, &router, &0, &env.ledger().sequence());
-
-        if amount_out < min_amount_out {
-            panic_with_error!(&env, SettlementError::SwapOutputBelowMinimum);
-        }
-        if input_token.balance(&current_contract) != balance_before - amount {
-            panic_with_error!(&env, SettlementError::SwapInputNotConsumed);
-        }
-        // Measure what the recipient actually received instead of trusting
-        // the router's return value; both must clear the slippage floor.
-        let amount_out = output_token
-            .balance(&recipient)
-            .checked_sub(recipient_out_before)
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::InvalidSwapParameters));
-        if amount_out < min_amount_out || reported_amount_out < min_amount_out {
-            panic_with_error!(&env, SettlementError::SwapOutputBelowMinimum);
-        }
-
-        env.storage().persistent().set(
-            &receipt_key,
-            &SwapReceipt {
-                driver: driver.clone(),
-                recipient: recipient.clone(),
-                from_token: from_token.clone(),
-                to_token: to_token.clone(),
-                amount_in: amount,
-                amount_out,
-                settled_at: now,
-            },
-        );
-        env.storage().persistent().extend_ttl(
-            &receipt_key,
-            shared_types::ttl::LEDGER_TTL_THRESHOLD,
-            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        env.events().publish(
-            (shared_types::events::settlement_swap_executed(&env),),
-            SettlementSwapExecutedEvent {
-                escrow_contract: caller,
-                delivery_id,
-                driver,
-                from_token,
-                to_token,
-                recipient,
-                amount_in: amount,
-                amount_out,
-            },
-        );
-
-        amount_out
-    }
-}
-
-/// Probe `token` for the SEP-41 token interface used by settlement payouts.
-///
-/// Returns `false` if `token` is not a contract or if either probe call fails
-/// or returns a value of the wrong type.
-fn is_token_contract(env: &Env, token: &Address) -> bool {
-    let client = soroban_sdk::token::TokenClient::new(env, token);
-    let decimals_ok = matches!(client.try_decimals(), Ok(Ok(_)));
-    decimals_ok && matches!(client.try_balance(&env.current_contract_address()), Ok(Ok(_)))
-}
-
-#[cfg(test)]
-mod test;
+/* … truncated 9313 chars — edit only what you need near the top … */

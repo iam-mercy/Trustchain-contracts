@@ -67,7 +67,6 @@ export const DeliveryErrorCodes = {
 export interface CreateDeliveryParams {
   sender: string;
   recipient: string;
-  deliveryId: bigint;
   metadata: DeliveryMetadata;
 }
 

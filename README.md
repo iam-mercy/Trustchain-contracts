@@ -428,3 +428,39 @@ Built with ❤️ by the Trustchain Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-221 -->
 - #221: Reject treasury proposals while a fleet is inactive
+
+<!-- handsoff-issue-234 -->
+- #234: Preserve the original creation timestamp during pending delivery metadata edits
+
+<!-- handsoff-issue-235 -->
+- #235: Verify escrow ownership and pre-delivery status before reclaiming expired delivery escrows
+
+<!-- handsoff-issue-236 -->
+- #236: Add two-step administrator handover to the delivery contract
+
+<!-- handsoff-issue-237 -->
+- #237: Provide an administrator cancellation path for pending delivery escrow rotations
+
+<!-- handsoff-issue-254 -->
+- #254: Persist the pre-checked liability total directly in single-escrow creation
+
+<!-- handsoff-issue-255 -->
+- #255: Reject escrow funding for deliveries already in transit, disputed, or terminal states
+
+<!-- handsoff-issue-211 -->
+- #211: Persist the checked final liability total for escrow batches
+
+<!-- handsoff-issue-213 -->
+- #213: Publish peer confirmation events from the applied proposals
+
+<!-- handsoff-issue-266 -->
+- #266: Renew persistent dispute case and pending-resolution TTLs on read
+
+<!-- handsoff-issue-267 -->
+- #267: Eliminate redundant double escrow-freeze invocation during dispute filing
+
+<!-- handsoff-issue-268 -->
+- #268: Add peer-rotation cancellations, pending-roster getters, and address validation to dispute governance
+
+<!-- handsoff-issue-269 -->
+- #269: Include verdict share, driver, and reputation delta fields in split and payout dispute events
